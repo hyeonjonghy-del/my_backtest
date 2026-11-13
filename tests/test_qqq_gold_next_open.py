@@ -5,6 +5,7 @@ import pandas as pd
 
 from strategies.qqq_gld_sgov_momentum_v2.strategy import (
     backtest_next_open_whole_shares,
+    build_live_order_plan,
     make_monthly_targets,
 )
 
@@ -79,3 +80,41 @@ def test_unavailable_post_listing_cash_etf_does_not_break_pre_listing_backtest()
         initial_capital=100_000.0,
     )
     assert not result.empty
+
+
+def test_live_plan_turns_fresh_ten_thousand_dollars_into_whole_share_orders() -> None:
+    plan, summary = build_live_order_plan(
+        pd.Series({"QQQ": 0.40, "GLD": 0.60, "SGOV": 0.0}),
+        pd.Series({"QQQ": 500.0, "GLD": 250.0, "SGOV": 100.0}),
+        pd.Series({"QQQ": 0, "GLD": 0, "SGOV": 0}),
+        current_cash=10_000.0,
+        cost_bps=10.0,
+    )
+
+    rows = plan.set_index("Symbol")
+    assert rows.loc["QQQ", "Target Shares"] == 8
+    assert rows.loc["GLD", "Target Shares"] == 23
+    assert rows.loc["SGOV", "Target Shares"] == 0
+    assert rows.loc["QQQ", "Order"] == "매수"
+    assert summary["target_cash"] >= 0
+    assert np.isclose(
+        summary["account_value"],
+        (rows["Target Shares"] * rows["Latest Price"]).sum()
+        + summary["estimated_fees"]
+        + summary["target_cash"],
+    )
+
+
+def test_live_plan_sells_old_cash_proxy_when_target_moves_to_sgov() -> None:
+    plan, _ = build_live_order_plan(
+        pd.Series({"QQQ": 0.24, "GLD": 0.06, "BIL": 0.0, "SGOV": 0.70}),
+        pd.Series({"QQQ": 500.0, "GLD": 250.0, "BIL": 92.0, "SGOV": 100.0}),
+        pd.Series({"QQQ": 0, "GLD": 0, "BIL": 100, "SGOV": 0}),
+        current_cash=800.0,
+        cost_bps=10.0,
+    )
+
+    rows = plan.set_index("Symbol")
+    assert rows.loc["BIL", "Target Shares"] == 0
+    assert rows.loc["BIL", "Order Shares"] == -100
+    assert rows.loc["SGOV", "Order Shares"] > 0

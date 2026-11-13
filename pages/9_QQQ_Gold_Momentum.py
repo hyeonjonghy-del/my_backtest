@@ -2,17 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime, timezone
 import importlib
 import sys
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
 
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "strategies"))
 
 from qqq_gld_sgov_momentum_v2 import strategy as momentum_strategy  # noqa: E402
@@ -22,6 +24,7 @@ from qqq_gld_sgov_momentum_v2 import strategy as momentum_strategy  # noqa: E402
 momentum_strategy = importlib.reload(momentum_strategy)
 ASSETS = momentum_strategy.ASSETS
 backtest = momentum_strategy.backtest_next_open_whole_shares
+build_live_order_plan = momentum_strategy.build_live_order_plan
 make_sgov_bil_proxy = momentum_strategy.make_sgov_bil_proxy
 
 
@@ -189,10 +192,42 @@ with st.sidebar:
     initial_capital = st.number_input(
         "백테스트 초기자본",
         min_value=1_000.0,
-        value=100_000.0 if market_label.startswith("미국:") else 100_000_000.0,
-        step=10_000.0 if market_label.startswith("미국:") else 10_000_000.0,
+        value=10_000.0 if market_label.startswith("미국:") else 100_000_000.0,
+        step=1_000.0 if market_label.startswith("미국:") else 10_000_000.0,
         key=f"v2_capital_{cash_name}",
         help="정수 수량과 잔여 현금을 반영하기 위한 기준 자본입니다.",
+    )
+    st.subheader("실전 계좌 입력")
+    st.caption("신규 시작은 모든 보유수량을 0, 현재 현금을 10,000달러로 두세요.")
+    execution_mode = st.radio(
+        "주문 계산 모드",
+        ("신규 시작 / 누락 주문 복구", "정기 월말 운용"),
+        index=0,
+        help=(
+            "신규 시작/복구는 현재 계좌를 목표비중에 맞춥니다. 정기 월말 운용은 직전 목표와 "
+            "새 목표가 달라질 때만 주문하며 가격 변동만으로 생긴 비중 차이는 재조정하지 않습니다."
+        ),
+    )
+    execution_symbols = list(dict.fromkeys(
+        ticker for ticker in market["execution_assets"].values() if ticker
+    ))
+    current_share_inputs = {
+        ticker: st.number_input(
+            f"현재 {ticker} 보유수량",
+            min_value=0,
+            value=0,
+            step=1,
+            key=f"live_shares_{cash_name}_{ticker}",
+        )
+        for ticker in execution_symbols
+    }
+    current_cash = st.number_input(
+        "현재 현금 ($)" if market_label.startswith("미국:") else "현재 현금 (원)",
+        min_value=0.0,
+        value=10_000.0 if market_label.startswith("미국:") else 100_000_000.0,
+        step=1_000.0 if market_label.startswith("미국:") else 1_000_000.0,
+        key=f"live_cash_{cash_name}",
+        help="주문 가능한 현금 잔액을 입력합니다.",
     )
     today = date.today()
     start_date = st.date_input(
@@ -245,7 +280,7 @@ st.caption("백테스트는 전월 말 종가로 목표 수량을 정하고 다�
 st.caption(market["cash_note"])
 
 if not run:
-    st.info("왼쪽에서 기간과 리밸런싱 주기를 선택한 뒤 ‘백테스트 실행’을 누르세요.")
+    st.info("왼쪽에서 설정과 현재 보유수량을 입력한 뒤 오른쪽 위 ‘백테스트 실행’을 누르세요.")
     st.stop()
 
 if start_date > end_date:
@@ -276,6 +311,93 @@ with st.spinner(f"{market_label} 데이터를 내려받아 전략을 계산 중�
 
 latest = result.iloc[-1]
 latest_date = result.index[-1].strftime("%Y-%m-%d")
+latest_day = result.index[-1]
+rebalance_targets = result.loc[
+    result["Rebalance"], ["Target QQQ", "Target GLD", "Target SGOV"]
+]
+target_changed = len(rebalance_targets) < 2 or not np.allclose(
+    rebalance_targets.iloc[-1].to_numpy(dtype=float),
+    rebalance_targets.iloc[-2].to_numpy(dtype=float),
+    rtol=0.0,
+    atol=1e-12,
+)
+force_sync = execution_mode.startswith("신규 시작")
+execution_required = force_sync or target_changed
+
+execution_data_fresh = False
+expected_latest = None
+if market_label.startswith("미국:") and end_date >= today:
+    try:
+        from core.us_execution import latest_completed_nyse_session
+
+        expected_latest = latest_completed_nyse_session(datetime.now(timezone.utc))
+        execution_data_fresh = latest_day.normalize() == expected_latest
+    except Exception:
+        execution_data_fresh = False
+
+live_plan = None
+live_summary = None
+live_plan_error = None
+try:
+    latest_price_map: dict[str, float] = {}
+    for ticker in execution_symbols:
+        frame = execution_frames[ticker]
+        available_close = frame.loc[frame.index <= latest_day, "close"].dropna()
+        if not available_close.empty:
+            latest_price_map[ticker] = float(available_close.iloc[-1])
+
+    execution_assets = market["execution_assets"]
+    cash_before = execution_assets.get("CASH_BEFORE")
+    cash_after = execution_assets.get("CASH_AFTER")
+    active_cash = cash_before
+    if cash_after and cash_after in execution_frames:
+        cash_after_quotes = execution_frames[cash_after].loc[
+            execution_frames[cash_after].index <= latest_day, "close"
+        ].dropna()
+        if not cash_after_quotes.empty:
+            active_cash = cash_after
+
+    target_trade_weights = pd.Series(0.0, index=list(latest_price_map), dtype=float)
+    target_trade_weights.loc[execution_assets["QQQ"]] = float(latest["Target QQQ"])
+    target_trade_weights.loc[execution_assets["GLD"]] = float(latest["Target GLD"])
+    if active_cash in target_trade_weights.index:
+        target_trade_weights.loc[active_cash] = float(latest["Target SGOV"])
+
+    missing_held_quotes = [
+        ticker for ticker, shares in current_share_inputs.items()
+        if shares and ticker not in latest_price_map
+    ]
+    if missing_held_quotes:
+        raise ValueError(f"현재가가 없는 보유종목: {', '.join(missing_held_quotes)}")
+    current_live_shares = pd.Series(
+        {ticker: current_share_inputs.get(ticker, 0) for ticker in latest_price_map},
+        dtype=float,
+    )
+    calculated_plan, calculated_summary = build_live_order_plan(
+        target_trade_weights,
+        pd.Series(latest_price_map, dtype=float),
+        current_live_shares,
+        current_cash,
+        cost_bps,
+    )
+    if execution_required:
+        live_plan, live_summary = calculated_plan, calculated_summary
+    else:
+        live_plan = calculated_plan.copy()
+        live_plan["Target Shares"] = live_plan["Current Shares"]
+        live_plan["Order"] = "유지"
+        live_plan["Order Shares"] = 0
+        live_plan["Estimated Order Value"] = 0.0
+        live_plan["Estimated Fee"] = 0.0
+        live_summary = {
+            "account_value": calculated_summary["account_value"],
+            "target_cash": float(current_cash),
+            "estimated_fees": 0.0,
+            "estimated_turnover": 0.0,
+        }
+except Exception as exc:
+    live_plan_error = str(exc)
+
 st.success(
     f"{market_label} | 12개월 모멘텀 · {rebalance_months}개월 리밸런싱 | "
     f"실제 계산 기간: {metrics['시작일']} ~ {metrics['종료일']}"
@@ -297,7 +419,74 @@ st.caption(
     "분할은 보유수량에, 배당은 현금에 반영했습니다."
 )
 
-overview_tab, history_tab, returns_tab = st.tabs(["전략 결과", "리밸런싱 이력", "월별·연도별 수익률"])
+execute_tab, overview_tab, history_tab, returns_tab = st.tabs(
+    ["실전 주문 계획", "전략 결과", "리밸런싱 이력", "월별·연도별 수익률"]
+)
+
+with execute_tab:
+    st.subheader("현재 계좌 → 전략 목표 주문")
+    st.caption(
+        "최신 종가를 기준으로 정수 주식 목표수량을 추정합니다. 실제 주문은 다음 정규장 시가와 "
+        "주문가능금액을 확인한 뒤 매도 주문부터 처리하세요."
+    )
+    if market_label.startswith("미국:"):
+        if execution_data_fresh:
+            st.success(f"최신 완료 NYSE 거래일({latest_day.date()}) 데이터로 주문을 계산했습니다.")
+        elif expected_latest is not None:
+            st.error(
+                f"실전 주문 차단: 최신 완료 NYSE 거래일은 {expected_latest.date()}이지만 "
+                f"현재 데이터는 {latest_day.date()}까지입니다. 아래 표는 참고용 추정치입니다."
+            )
+        else:
+            st.warning("과거 종료일 또는 최신 여부를 확인할 수 없는 데이터입니다. 아래 표는 모의 주문용입니다.")
+
+    if live_plan_error:
+        st.error(f"주문 계획을 계산하지 못했습니다: {live_plan_error}")
+    elif live_plan is not None and live_summary is not None:
+        if force_sync:
+            st.warning("신규 시작/복구 모드: 현재 계좌를 최신 전략 목표에 맞추는 동기화 주문입니다.")
+        elif target_changed:
+            st.success("정기 월말 운용: 직전 리밸런싱 대비 목표비중이 변경되어 주문을 계산했습니다.")
+        else:
+            st.info("정기 월말 운용: 목표비중 변경이 없어 가격 변동에 따른 재조정 주문을 만들지 않았습니다.")
+        orders = live_plan.loc[live_plan["Order Shares"] != 0]
+        if orders.empty:
+            st.success("현재 보유수량이 목표수량과 일치하여 예상 주문이 없습니다.")
+        else:
+            order_text = " · ".join(
+                f"{row['Symbol']} {abs(int(row['Order Shares'])):,}주 {row['Order']}"
+                for _, row in orders.iterrows()
+            )
+            st.info(f"예상 주문: {order_text}")
+
+        shown_plan = live_plan.copy()
+        for column in ["Latest Price", "Estimated Order Value", "Estimated Fee"]:
+            shown_plan[column] = shown_plan[column].map(lambda value: f"{value:,.2f}")
+        shown_plan["Target Weight"] = shown_plan["Target Weight"].map(lambda value: f"{value:.1%}")
+        for column in ["Current Shares", "Target Shares", "Order Shares"]:
+            shown_plan[column] = shown_plan[column].map(lambda value: f"{int(value):,}")
+        st.dataframe(shown_plan, use_container_width=True, hide_index=True)
+
+        currency = "$" if market_label.startswith("미국:") else "₩"
+        p1, p2, p3, p4 = st.columns(4)
+        p1.metric("현재 평가금액", f"{currency}{live_summary['account_value']:,.2f}")
+        p2.metric("예상 주문금액", f"{currency}{live_summary['estimated_turnover']:,.2f}")
+        p3.metric("예상 거래비용", f"{currency}{live_summary['estimated_fees']:,.2f}")
+        p4.metric("주문 후 예상 현금", f"{currency}{live_summary['target_cash']:,.2f}")
+
+        st.markdown(
+            """
+1. 매월 마지막 거래일 종가가 확정된 뒤 이 페이지를 다시 실행합니다.
+2. 목표비중이 바뀌었거나 신규 계좌를 동기화할 때만 주문표를 사용합니다.
+3. 매도 수량을 먼저 주문하고, 실제 체결금액을 확인한 뒤 매수 수량을 주문합니다.
+4. 다음 시가가 기준 종가와 크게 다르면 체결 후 현재 수량과 현금을 다시 입력해 재계산합니다.
+5. 주문 체결 내역과 계산 화면을 별도로 보관합니다.
+"""
+        )
+        st.warning(
+            "이 화면은 주문 추정 및 모의운용 도구입니다. 아직 증권사 주문 전송 기능은 연결하지 않았으며, "
+            "자동매매 전에는 충분한 기간의 모의운용과 주문·잔고 대조가 필요합니다."
+        )
 
 with overview_tab:
     st.subheader("자산 및 포트폴리오 성장곡선")
@@ -338,23 +527,36 @@ with overview_tab:
     )
 
 with history_tab:
-    rebalance_table = result.loc[result["Rebalance"], [
+    weight_columns = [
         "SGOV rank", "Target QQQ", "Target GLD", "Target SGOV",
         "Actual QQQ", "Actual GLD", "Actual SGOV", "Turnover",
-    ]].copy()
+    ]
+    share_columns = [column for column in result.columns if column.startswith("Shares ")]
+    rebalance_table = result.loc[
+        result["Rebalance"], weight_columns + share_columns + ["Residual Cash"]
+    ].copy()
     rebalance_table.index = rebalance_table.index.strftime("%Y-%m-%d")
     rebalance_table.index.name = "리밸런싱일"
     rebalance_table = rebalance_table.rename(columns={
         "SGOV rank": f"{cash_name} 순위",
         **{f"Target {asset}": f"목표 {name}" for asset, name in zip(ASSETS, display_names)},
         **{f"Actual {asset}": f"실제 {name}" for asset, name in zip(ASSETS, display_names)},
+        **{column: f"보유 {column.removeprefix('Shares ')} 수량" for column in share_columns},
         "Turnover": "회전율",
+        "Residual Cash": "잔여 현금",
     })
     rebalance_table[f"{cash_name} 순위"] = rebalance_table[f"{cash_name} 순위"].map(lambda value: f"{int(value)}위")
-    for column in rebalance_table.columns[1:]:
+    percent_columns = [
+        column for column in rebalance_table.columns
+        if column.startswith("목표 ") or column.startswith("실제 ") or column == "회전율"
+    ]
+    for column in percent_columns:
         rebalance_table[column] = rebalance_table[column].map(lambda value: f"{value:.2%}")
+    for column in [column for column in rebalance_table.columns if column.startswith("보유 ")]:
+        rebalance_table[column] = rebalance_table[column].map(lambda value: f"{int(value):,}")
+    rebalance_table["잔여 현금"] = rebalance_table["잔여 현금"].map(lambda value: f"{value:,.2f}")
     st.dataframe(rebalance_table, use_container_width=True)
-    st.caption("목표 비중은 해당 리밸런싱일에 적용된 전월 말 신호입니다.")
+    st.caption("목표 비중과 정수 보유수량은 해당 리밸런싱일에 적용된 전월 말 신호 기준입니다.")
 
 with returns_tab:
     st.dataframe(annual_monthly_table(result).style.format("{:.2%}", na_rep="-"), use_container_width=True)

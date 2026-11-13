@@ -200,6 +200,73 @@ def backtest(
     return result, metrics
 
 
+def build_live_order_plan(
+    target_weights: pd.Series,
+    latest_prices: pd.Series,
+    current_shares: pd.Series,
+    current_cash: float,
+    cost_bps: float = 10.0,
+) -> tuple[pd.DataFrame, dict[str, float]]:
+    """Estimate whole-share synchronization orders at the latest close.
+
+    The returned quantities are planning estimates for the next regular-session
+    open. They use the same whole-share optimizer as the historical backtest.
+    """
+    from core.whole_share_optimizer import optimize_whole_share_targets
+
+    symbols = list(target_weights.index)
+    if not symbols:
+        raise ValueError("At least one tradeable symbol is required")
+    prices = latest_prices.reindex(symbols).astype(float)
+    shares = current_shares.reindex(symbols).fillna(0.0).astype(float)
+    targets = target_weights.reindex(symbols).fillna(0.0).astype(float)
+    if cost_bps < 0:
+        raise ValueError("cost_bps cannot be negative")
+    if current_cash < 0:
+        raise ValueError("current_cash cannot be negative")
+    if not np.isfinite(prices).all() or (prices <= 0).any():
+        raise ValueError("latest prices must be finite and positive")
+    if not np.isfinite(shares).all() or (shares < 0).any():
+        raise ValueError("current shares must be finite and non-negative")
+    if not np.allclose(shares, np.rint(shares), atol=1e-9, rtol=0.0):
+        raise ValueError("current shares must be whole numbers")
+    if not np.isfinite(targets).all() or (targets < 0).any() or targets.sum() > 1 + 1e-10:
+        raise ValueError("target weights must be finite, non-negative, and sum to at most 1")
+
+    fee_rate = cost_bps / 10000.0
+    target_units = pd.Series(
+        optimize_whole_share_targets(targets, prices, shares, current_cash, fee_rate),
+        index=symbols,
+        dtype=int,
+    )
+    current_units = np.rint(shares).astype(int)
+    order_units = target_units - current_units
+    order_values = order_units.abs() * prices
+    estimated_fees = order_values * fee_rate
+    account_value = float(current_cash + (current_units * prices).sum())
+    target_cash = float(account_value - (target_units * prices).sum() - estimated_fees.sum())
+    plan = pd.DataFrame(
+        {
+            "Symbol": symbols,
+            "Latest Price": prices.to_numpy(),
+            "Target Weight": targets.to_numpy(),
+            "Current Shares": current_units.to_numpy(),
+            "Target Shares": target_units.to_numpy(),
+            "Order": np.where(order_units > 0, "매수", np.where(order_units < 0, "매도", "유지")),
+            "Order Shares": order_units.to_numpy(),
+            "Estimated Order Value": order_values.to_numpy(),
+            "Estimated Fee": estimated_fees.to_numpy(),
+        }
+    )
+    summary = {
+        "account_value": account_value,
+        "target_cash": max(target_cash, 0.0),
+        "estimated_fees": float(estimated_fees.sum()),
+        "estimated_turnover": float(order_values.sum()),
+    }
+    return plan, summary
+
+
 def backtest_next_open_whole_shares(
     prices: pd.DataFrame,
     execution_frames: dict[str, pd.DataFrame],

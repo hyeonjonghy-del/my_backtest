@@ -34,3 +34,10 @@
 - Upbit BTC strategies
 
 Removed strategies remain recoverable from Git history.
+
+
+## Metals Adaptive (Review)
+
+- GLD: MA180, full exposure in trend; `pages/12_GLD_Adaptive.py`.
+- PSLV: MA40, 15% target volatility, maximum 50%; `pages/13_PSLV_Adaptive.py`.
+- Rules and research: [METALS_ADAPTIVE.md](METALS_ADAPTIVE.md).

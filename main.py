@@ -10,6 +10,20 @@ PAGES_DIR = ROOT / "pages"
 
 STRATEGIES = [
     {
+        "page": "12_GLD_Adaptive.py",
+        "name": "GLD Adaptive Trend / Volatility",
+        "role": "Gold independent strategy",
+        "decision": "Review",
+        "note": "BTC/ETH-style trend bands; 252-day annualization and next-open execution.",
+    },
+    {
+        "page": "13_PSLV_Adaptive.py",
+        "name": "PSLV Adaptive Trend / Volatility",
+        "role": "Silver independent strategy",
+        "decision": "Review",
+        "note": "Independent PSLV market-price strategy with cash defense; research defaults.",
+    },
+    {
         "page": "11_COMP_Strategy.py",
         "name": "COMP Korea Stock Selection",
         "role": "Korea stock-selection research",

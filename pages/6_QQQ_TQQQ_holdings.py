@@ -599,7 +599,7 @@ with st.sidebar:
     )
 
     st.subheader("Bear / Trading")
-    bear_qqq = st.slider("Bear-regime QQQ weight (%)", 0, 100, 30, 5) / 100
+    bear_qqq = st.slider("Bear-regime QQQ weight (%)", 0, 100, 40, 5) / 100
     rebalance = st.radio("Rebalance", ["Daily", "Weekly", "Monthly"], index=0, horizontal=True)
     cost_rate = st.number_input("One-way trading cost (%)", min_value=0.0, value=0.25, step=0.01) / 100
     recover_execution = st.checkbox(
